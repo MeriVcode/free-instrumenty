@@ -1,0 +1,115 @@
+name: Автоматическая витрина бесплатных инструментов
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - name: Собрать витрину
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from html.parser import HTMLParser
+          from html import escape
+          from urllib.parse import quote, unquote, urlsplit
+          import re, shutil
+
+          root = Path.cwd()
+          out = root / '_site'
+          if out.exists():
+              shutil.rmtree(out)
+          out.mkdir()
+          for item in root.iterdir():
+              if item.name.startswith('.') or item.name == '_site':
+                  continue
+              if item.is_dir():
+                  shutil.copytree(item, out / item.name, ignore=shutil.ignore_patterns('.git', '.github'))
+              elif item.is_file():
+                  shutil.copy2(item, out / item.name)
+
+          class Info(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=True)
+                  self.in_title = False
+                  self.title = []
+                  self.meta = {}
+                  self.links = []
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if tag == 'title':
+                      self.in_title = True
+                  if tag == 'meta':
+                      key = (a.get('name') or a.get('property') or '').lower()
+                      self.meta[key] = a.get('content') or ''
+                  if tag == 'a' and a.get('href'):
+                      self.links.append(a['href'])
+              def handle_endtag(self, tag):
+                  if tag == 'title':
+                      self.in_title = False
+              def handle_data(self, data):
+                  if self.in_title:
+                      self.title.append(data)
+
+          index = root / 'index.html'
+          source = index.read_text(encoding='utf-8-sig')
+          base = Info()
+          base.feed(source)
+          existing = {unquote(urlsplit(href).path).rstrip('/').split('/')[-1] for href in base.links}
+          skip = {'index.html', '404.html', '500.html'}
+          cards = []
+          for file in sorted(root.glob('*.html'), key=lambda p: p.name.casefold()):
+              if file.name.lower() in skip or file.name in existing or file.name.startswith(('.', '_')):
+                  continue
+              info = Info()
+              info.feed(file.read_text(encoding='utf-8-sig'))
+              if info.meta.get('catalog-hide', '').strip().lower() in {'true','yes','1'}:
+                  continue
+              title = ' '.join((info.meta.get('catalog-title') or ''.join(info.title) or file.stem.replace('-', ' ').replace('_', ' ')).split())
+              desc = ' '.join((info.meta.get('catalog-description') or info.meta.get('description') or 'Откройте инструмент и используйте его на занятии.').split())
+              category = info.meta.get('catalog-category') or 'Бесплатный инструмент'
+              href = quote(file.name)
+              cards.append(f'''<article class="card auto-card"><div class="content">
+          <span class="tag">{escape(category)}</span><h2>{escape(title)}</h2><p>{escape(desc)}</p>
+          <div class="actions"><a class="primary" href="{href}">Открыть инструмент</a><button type="button" class="auto-copy">Копировать ссылку</button></div>
+          <div class="feedback" role="status" aria-live="polite"></div><input class="linkfield" aria-label="Ссылка на инструмент" readonly hidden></div></article>''')
+
+          # Добавляем карточки только в опубликованную копию. Исходный index.html не меняется.
+          match = re.search(r'<section\b[^>]*\bclass\s*=\s*["\'][^"\']*\bcatalog\b[^"\']*["\'][^>]*>', source, re.I)
+          if not match:
+              raise SystemExit('В index.html не найден раздел catalog. Публикация остановлена, прежняя витрина сохранена.')
+          end = re.search(r'</section\s*>', source[match.end():], re.I)
+          if not end:
+              raise SystemExit('Не найден конец раздела catalog.')
+          pos = match.end() + end.start()
+          source = source[:pos] + '\n' + '\n'.join(cards) + '\n' + source[pos:]
+          extra = '''<style>.auto-card{grid-template-columns:minmax(0,1fr)}.auto-card .content{max-width:100%}</style>
+          <script>document.querySelectorAll('.auto-copy').forEach(button=>button.addEventListener('click',async()=>{const card=button.closest('article'),url=card.querySelector('a.primary').href,status=card.querySelector('.feedback'),input=card.querySelector('.linkfield');try{await navigator.clipboard.writeText(url);status.textContent='Ссылка скопирована.';input.hidden=true;}catch(e){input.hidden=false;input.value=url;input.focus();input.select();status.textContent='Ссылка выделена. Нажмите Ctrl+C.';}}));</script>'''
+          source = re.sub(r'</body\s*>', lambda m: extra + m.group(0), source, count=1, flags=re.I)
+          (out / 'index.html').write_text(source, encoding='utf-8')
+          (out / '.nojekyll').touch()
+          print(f'Добавлено новых карточек: {len(cards)}')
+          PY
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - uses: actions/deploy-pages@v4
+        id: deployment
